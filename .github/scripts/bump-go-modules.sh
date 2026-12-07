@@ -14,8 +14,41 @@ grype_json=$1
 main_module=$(go list -m)
 work=$(mktemp -d)
 
-# vgt A B: true when version A sorts strictly after version B.
-vgt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]; }
+# vgt A B: true when version A is strictly newer than version B under semver
+# precedence, which Go modules use: a pre-release or pseudo-version such as
+# 1.2.4-0.20260101000000-abcdef123456 sorts before 1.2.4. Build metadata is ignored.
+vgt() {
+  awk -v a="${1#v}" -v b="${2#v}" '
+    function isnum(x) { return x ~ /^[0-9]+$/ }
+    # Compare pre-release identifier lists; returns -1, 0 or 1.
+    function cmppre(x, y,   xs, ys, nx, ny, i) {
+      if (x == y) return 0
+      if (x == "") return 1
+      if (y == "") return -1
+      nx = split(x, xs, "."); ny = split(y, ys, ".")
+      for (i = 1; i <= nx && i <= ny; i++) {
+        if (xs[i] == ys[i]) continue
+        if (isnum(xs[i]) && isnum(ys[i])) return (xs[i] + 0 > ys[i] + 0) ? 1 : -1
+        if (isnum(xs[i])) return -1
+        if (isnum(ys[i])) return 1
+        return (xs[i] > ys[i]) ? 1 : -1
+      }
+      return (nx > ny) ? 1 : (nx < ny) ? -1 : 0
+    }
+    function parse(v, out,   core, dash, n, parts) {
+      sub(/\+.*/, "", v)
+      dash = index(v, "-")
+      core = dash ? substr(v, 1, dash - 1) : v
+      out["pre"] = dash ? substr(v, dash + 1) : ""
+      n = split(core, parts, ".")
+      out[1] = parts[1] + 0; out[2] = (n >= 2) ? parts[2] + 0 : 0; out[3] = (n >= 3) ? parts[3] + 0 : 0
+    }
+    BEGIN {
+      parse(a, A); parse(b, B)
+      for (i = 1; i <= 3; i++) if (A[i] != B[i]) exit (A[i] > B[i]) ? 0 : 1
+      exit (cmppre(A["pre"], B["pre"]) > 0) ? 0 : 1
+    }'
+}
 
 jq -r '.matches[]
     | select(.artifact.type == "go-module" and .artifact.name != "stdlib")
@@ -41,7 +74,10 @@ while IFS=$'\t' read -r mod installed vuln fixes; do
 done < "$work/findings.tsv"
 
 while read -r mod <&3; do
-  target=$(awk -v m="$mod" '$1 == m {print $2}' "$work/targets.txt" | sort -V | tail -n1)
+  target=""
+  while read -r candidate; do
+    if [ -z "$target" ] || vgt "$candidate" "$target"; then target=$candidate; fi
+  done < <(awk -v m="$mod" '$1 == m {print $2}' "$work/targets.txt")
 
   replacement=$(go mod edit -json | jq -r --arg m "$mod" \
     'first(.Replace[]? | select(.Old.Path == $m) | "\(.New.Path) \(.New.Version // "")") // empty')
