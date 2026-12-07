@@ -261,8 +261,24 @@ jobs:
           title: "fix(deps): bump dependencies flagged by nightly Grype scan"
           body-path: ${{ runner.temp }}/pr-body.md
           labels: dependencies
-          # always-true also turns an existing ready PR back into a draft when an update still fails.
-          draft: ${{ steps.rescan.outputs.ready == 'true' && 'false' || 'always-true' }}
+          # Applies on create only; the next step keeps an existing PR's draft state in sync.
+          draft: ${{ steps.rescan.outputs.ready != 'true' }}
+
+      - name: Sync draft state
+        # The action changes draft state only on create or when the branch changes, so set it
+        # here on every run: draft while the scan or tests still fail, ready once both pass.
+        if: steps.cpr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ secrets.DEP_BUMP_TOKEN || github.token }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+          READY: ${{ steps.rescan.outputs.ready }}
+        run: |
+          is_draft=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)
+          if [ "$READY" = true ] && [ "$is_draft" = true ]; then
+            gh pr ready "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
+          elif [ "$READY" != true ] && [ "$is_draft" = false ]; then
+            gh pr ready --undo "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
+          fi
 
       - name: Report
         env:
