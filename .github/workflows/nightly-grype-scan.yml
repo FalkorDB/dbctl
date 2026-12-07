@@ -145,9 +145,17 @@ jobs:
         run: .github/scripts/bump-go-modules.sh "$GRYPE_JSON"
 
       - name: Verify the build
+        id: verify
         run: |
           go build ./...
           go vet ./...
+          # Failing tests don't stop the PR; they make it a draft and are reported in its body.
+          set +e
+          go test ./... > "$RUNNER_TEMP/go-test.log" 2>&1
+          rc=$?
+          set -e
+          tail -n 100 "$RUNNER_TEMP/go-test.log"
+          echo "tests_passed=$([ "$rc" -eq 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
@@ -166,12 +174,15 @@ jobs:
         env:
           GRYPE: ${{ steps.grype.outputs.cmd }}
           BEFORE: ${{ runner.temp }}/before/grype.json
+          AFTER: ${{ runner.temp }}/after/grype.json
           CUR_GO: ${{ steps.versions.outputs.current_go }}
           NEW_GO: ${{ steps.versions.outputs.go }}
+          TESTS_PASSED: ${{ steps.verify.outputs.tests_passed }}
         run: |
           set -euo pipefail
+          mkdir -p "$(dirname "$AFTER")"
           set +e
-          .github/scripts/grype-scan-image.sh after.json
+          .github/scripts/grype-scan-image.sh "$AFTER"
           rc=$?
           set -e
           # 0 = clean, 2 = findings remain; anything else is a build or Grype error.
@@ -179,7 +190,11 @@ jobs:
             exit "$rc"
           fi
           clean=$([ "$rc" -eq 0 ] && echo true || echo false)
-          echo "clean=$clean" >> "$GITHUB_OUTPUT"
+          ready=$([ "$clean" = true ] && [ "$TESTS_PASSED" = true ] && echo true || echo false)
+          {
+            echo "clean=$clean"
+            echo "ready=$ready"
+          } >> "$GITHUB_OUTPUT"
 
           rows() {
             jq -r '.matches[]
@@ -194,6 +209,15 @@ jobs:
             else
               echo "⚠️ The rebuilt image still has fixable findings at or above ${SEVERITY_CUTOFF}; this PR is a draft and needs a manual follow-up."
             fi
+            if [ "$TESTS_PASSED" = true ]; then
+              echo "✅ \`go test ./...\` passes."
+            else
+              echo "⚠️ \`go test ./...\` fails after the bump; this PR is a draft. Last lines of the output:"
+              echo
+              echo '```'
+              tail -n 40 "$RUNNER_TEMP/go-test.log"
+              echo '```'
+            fi
             echo
             echo "<details><summary>Findings before</summary>"
             echo
@@ -207,13 +231,19 @@ jobs:
             echo
             echo "| Package | Installed | Fixed in | Vulnerability | Severity |"
             echo "| --- | --- | --- | --- | --- |"
-            rows after.json | awk 'NR <= 150'
+            rows "$AFTER" | awk 'NR <= 150'
             echo
             echo "</details>"
             echo
             echo "_Opened by the [nightly Grype scan](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})._"
           } > "$RUNNER_TEMP/pr-body.md"
-          rm -f after.json
+
+      - name: Upload rescan results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grype-results-after-bump
+          path: ${{ runner.temp }}/after/grype.json
+          retention-days: 14
 
       - name: Open or update pull request
         id: cpr
@@ -231,7 +261,8 @@ jobs:
           title: "fix(deps): bump dependencies flagged by nightly Grype scan"
           body-path: ${{ runner.temp }}/pr-body.md
           labels: dependencies
-          draft: ${{ steps.rescan.outputs.clean != 'true' }}
+          # always-true also turns an existing ready PR back into a draft when an update still fails.
+          draft: ${{ steps.rescan.outputs.ready == 'true' && 'false' || 'always-true' }}
 
       - name: Report
         env:
