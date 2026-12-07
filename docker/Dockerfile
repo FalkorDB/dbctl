@@ -11,7 +11,7 @@
 #TARGETARCH - Architecture from --platform, e.g. arm64
 #TARGETVARIANT - used to set target ARM variant, e.g. v7
 
-ARG GO_VERSION=1.27.3-alpine
+ARG GO_VERSION=1.27.4-alpine
                                                                                 
 FROM --platform=${BUILDPLATFORM} golang:${GO_VERSION} as builder
 
@@ -37,7 +37,7 @@ RUN --mount=type=bind,target=. \
     --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="${LD_FLAGS}" -a -o /out/dbctl cmd/dbctl/main.go
 
-FROM docker.io/alpine:3.24 as dist
+FROM docker.io/alpine:3.25 as dist
 ARG APK_MIRROR
 
 COPY ./config /config
