@@ -1,0 +1,285 @@
+name: Nightly Grype Scan
+
+# Builds the image from main every night and scans it with Grype.
+# When fixable high/critical vulnerabilities are found, the "bump" job raises the
+# Go toolchain, the Alpine base image and the affected Go modules to fixed
+# versions, rebuilds, rescans and opens (or updates) a pull request.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-grype-scan
+  cancel-in-progress: false
+
+env:
+  IMAGE: falkordb/kubeblocks-dbctl:nightly-scan
+  SEVERITY_CUTOFF: high
+  BUMP_BRANCH: automation/grype-dep-bumps
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    outputs:
+      vulnerable: ${{ steps.scan.outputs.vulnerable }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          push: false
+          load: true
+          pull: true
+          tags: ${{ env.IMAGE }}
+
+      - name: Install Grype
+        id: grype
+        uses: anchore/scan-action/download-grype@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          cache-db: true
+
+      - name: Scan image
+        id: scan
+        env:
+          GRYPE: ${{ steps.grype.outputs.cmd }}
+        run: |
+          set +e
+          "$GRYPE" "docker:${IMAGE}" --only-fixed --fail-on "$SEVERITY_CUTOFF" \
+            -o table -o json=grype.json
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "vulnerable=false" >> "$GITHUB_OUTPUT"
+          elif [ "$rc" -eq 2 ]; then
+            # Grype exits 2 when a finding meets --fail-on.
+            echo "vulnerable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Grype failed with exit code $rc"
+            exit "$rc"
+          fi
+
+      - name: Summarize findings
+        if: always() && hashFiles('grype.json') != ''
+        run: |
+          {
+            echo "### Nightly Grype scan (fixable, all severities)"
+            echo
+            echo "| Package | Installed | Fixed in | Vulnerability | Severity |"
+            echo "| --- | --- | --- | --- | --- |"
+            jq -r '.matches[]
+              | "| \(.artifact.name) | \(.artifact.version) | \(.vulnerability.fix.versions | join(", ")) | \(.vulnerability.id) | \(.vulnerability.severity) |"' \
+              grype.json | sort -u | head -n 200
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload scan results
+        if: always() && hashFiles('grype.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grype-results
+          path: grype.json
+          retention-days: 14
+
+      - name: Fail on fixable vulnerabilities
+        if: steps.scan.outputs.vulnerable == 'true'
+        run: |
+          echo "::error::Fixable vulnerabilities at or above '${SEVERITY_CUTOFF}' found; the bump job will open a pull request."
+          exit 1
+
+  bump:
+    needs: scan
+    if: always() && needs.scan.outputs.vulnerable == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download scan results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: grype-results
+          path: ${{ runner.temp }}/before
+
+      - name: Resolve latest Go and Alpine versions
+        id: versions
+        run: |
+          set -euo pipefail
+          cur_go=$(awk '/^go /{print $2}' go.mod)
+          minor="go${cur_go%.*}."
+          releases=$(curl -fsSL 'https://go.dev/dl/?mode=json')
+          # Latest patch of the current minor; if that minor is no longer supported, the newest stable.
+          new_go=$(jq -r --arg m "$minor" '([.[].version | select(startswith($m))][0]) // .[0].version' <<<"$releases")
+          new_go=${new_go#go}
+          alpine=$(curl -fsSL https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml \
+            | awk '/branch:/{sub("v","",$2); print $2; exit}')
+          {
+            echo "current_go=$cur_go"
+            echo "go=$new_go"
+            echo "alpine=$alpine"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.versions.outputs.go }}
+          cache: false
+
+      - name: Bump Go toolchain and Alpine base image
+        env:
+          NEW_GO: ${{ steps.versions.outputs.go }}
+          NEW_ALPINE: ${{ steps.versions.outputs.alpine }}
+        run: |
+          set -euo pipefail
+          go mod edit -go="$NEW_GO"
+          sed -i -E "s/^ARG GO_VERSION=.*/ARG GO_VERSION=${NEW_GO}-alpine/" docker/Dockerfile
+          sed -i -E "s#^(FROM docker\.io/alpine:)[^ ]+#\1${NEW_ALPINE}#" docker/Dockerfile
+
+      - name: Bump vulnerable Go modules
+        env:
+          GRYPE_JSON: ${{ runner.temp }}/before/grype.json
+        run: |
+          set -euo pipefail
+          main_module=$(go list -m)
+          # For each module, the lowest fixed version newer than the installed one.
+          jq -r '.matches[]
+              | select(.artifact.type == "go-module" and .artifact.name != "stdlib")
+              | select(.vulnerability.fix.state == "fixed")
+              | .artifact.name as $n | .artifact.version as $v
+              | .vulnerability.fix.versions[] | "\($n) \($v) \(.)"' "$GRYPE_JSON" \
+            | sort -u > "$RUNNER_TEMP/fixes.txt"
+          cat "$RUNNER_TEMP/fixes.txt"
+          for mod in $(awk '{print $1}' "$RUNNER_TEMP/fixes.txt" | sort -u); do
+            [ "$mod" = "$main_module" ] && continue
+            installed=$(awk -v m="$mod" '$1==m {print $2; exit}' "$RUNNER_TEMP/fixes.txt")
+            installed=${installed#v}
+            target=$(awk -v m="$mod" '$1==m {sub("^v","",$3); print $3}' "$RUNNER_TEMP/fixes.txt" \
+              | { cat; echo "$installed"; } | sort -V -u \
+              | awk -v cur="$installed" 'found {print; exit} $0==cur {found=1}')
+            if [ -z "$target" ]; then
+              echo "::warning::No fixed version above $installed for $mod"
+              continue
+            fi
+            echo "go get ${mod}@v${target}"
+            go get "${mod}@v${target}"
+          done
+          go mod tidy
+
+      - name: Verify the build
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build bumped image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          push: false
+          load: true
+          pull: true
+          tags: ${{ env.IMAGE }}
+
+      - name: Install Grype
+        id: grype
+        uses: anchore/scan-action/download-grype@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          cache-db: true
+
+      - name: Rescan and write pull request body
+        id: rescan
+        env:
+          GRYPE: ${{ steps.grype.outputs.cmd }}
+          BEFORE: ${{ runner.temp }}/before/grype.json
+          CUR_GO: ${{ steps.versions.outputs.current_go }}
+          NEW_GO: ${{ steps.versions.outputs.go }}
+        run: |
+          set -euo pipefail
+          set +e
+          "$GRYPE" "docker:${IMAGE}" --only-fixed --fail-on "$SEVERITY_CUTOFF" -o json=after.json -o table
+          rc=$?
+          set -e
+          [ "$rc" -le 2 ] || exit "$rc"
+          clean=$([ "$rc" -eq 0 ] && echo true || echo false)
+          echo "clean=$clean" >> "$GITHUB_OUTPUT"
+
+          rows() {
+            jq -r '.matches[]
+              | "| \(.artifact.name) | \(.artifact.version) | \(.vulnerability.fix.versions | join(", ")) | \(.vulnerability.id) | \(.vulnerability.severity) |"' "$1" | sort -u
+          }
+          {
+            echo "The nightly Grype scan found fixable vulnerabilities at or above **${SEVERITY_CUTOFF}** severity."
+            echo "This PR bumps the Go toolchain (${CUR_GO} → ${NEW_GO}), the Alpine base image and the affected Go modules."
+            echo
+            if [ "$clean" = true ]; then
+              echo "✅ The rebuilt image passes the scan."
+            else
+              echo "⚠️ The rebuilt image still has fixable findings at or above ${SEVERITY_CUTOFF}; this PR is a draft and needs a manual follow-up."
+            fi
+            echo
+            echo "<details><summary>Findings before</summary>"
+            echo
+            echo "| Package | Installed | Fixed in | Vulnerability | Severity |"
+            echo "| --- | --- | --- | --- | --- |"
+            rows "$BEFORE" | head -n 150
+            echo
+            echo "</details>"
+            echo
+            echo "<details><summary>Findings after (fixable, all severities)</summary>"
+            echo
+            echo "| Package | Installed | Fixed in | Vulnerability | Severity |"
+            echo "| --- | --- | --- | --- | --- |"
+            rows after.json | head -n 150
+            echo
+            echo "</details>"
+            echo
+            echo "_Opened by the [nightly Grype scan](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})._"
+          } > "$RUNNER_TEMP/pr-body.md"
+          rm -f after.json
+
+      - name: Open or update pull request
+        id: cpr
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          # A PAT or app token (DEP_BUMP_TOKEN) lets CI run on the PR; GITHUB_TOKEN-created PRs do not trigger workflows.
+          token: ${{ secrets.DEP_BUMP_TOKEN || github.token }}
+          branch: ${{ env.BUMP_BRANCH }}
+          delete-branch: true
+          add-paths: |
+            go.mod
+            go.sum
+            docker/Dockerfile
+          commit-message: "fix(deps): bump dependencies flagged by Grype"
+          title: "fix(deps): bump dependencies flagged by nightly Grype scan"
+          body-path: ${{ runner.temp }}/pr-body.md
+          labels: |
+            dependencies
+            security
+          draft: ${{ steps.rescan.outputs.clean != 'true' }}
+
+      - name: Report
+        env:
+          PR_URL: ${{ steps.cpr.outputs.pull-request-url }}
+          PR_OP: ${{ steps.cpr.outputs.pull-request-operation }}
+        run: |
+          if [ -z "$PR_URL" ]; then
+            echo "::error::Vulnerabilities were found but no dependency change could be made automatically; fix them by hand."
+            exit 1
+          fi
+          echo "Pull request ${PR_OP:-unchanged}: $PR_URL" | tee -a "$GITHUB_STEP_SUMMARY"
