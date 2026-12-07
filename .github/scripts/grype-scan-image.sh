@@ -23,7 +23,7 @@ for platform in $platforms; do
   echo "::endgroup::"
 
   set +e
-  "$GRYPE" "docker:${tag}" --only-fixed --fail-on "$SEVERITY_CUTOFF" -o "json=${tmp}/${arch}.json"
+  "$GRYPE" "docker:${tag}" --only-fixed --fail-on "$SEVERITY_CUTOFF" -o json --file "${tmp}/${arch}.json"
   rc=$?
   set -e
   case $rc in
