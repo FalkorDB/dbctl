@@ -69,8 +69,12 @@ jobs:
           load: true
           platforms: ${{ matrix.platform }}
           tags: falkordb/kubeblocks-dbctl:scan-${{ matrix.arch }}
+          # Same value in the publish job, so it reuses the exact layer that was scanned.
+          # run_attempt makes a re-run upgrade packages again instead of reusing an old layer.
+          build-args: APK_UPGRADE_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: type=gha,scope=release-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }},ignore-error=true
+          # Cache export must succeed: the publish job relies on it to push the scanned layers.
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
 
       - name: Scan image with Grype
         id: grype
@@ -79,8 +83,8 @@ jobs:
           image: falkordb/kubeblocks-dbctl:scan-${{ matrix.arch }}
           only-fixed: true
           severity-cutoff: high
-          # Report-only until existing vulnerabilities are fixed; set to true to block releases.
-          fail-build: false
+          # Block the release if any platform has a fixable high/critical finding.
+          fail-build: true
           cache-db: true
 
       - name: Upload Grype results to code scanning
@@ -114,16 +118,46 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Build and push Docker image
+      # Push by digest only: no public tag points at the image until it passes the scan below.
+      - name: Build and push Docker image by digest
+        id: publish
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./docker/Dockerfile
-          push: true
           platforms: linux/amd64,linux/arm64
+          build-args: APK_UPGRADE_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: |
             type=gha,scope=release-amd64
             type=gha,scope=release-arm64
-          tags: |
-            falkordb/kubeblocks-dbctl:${{ needs.release-version.outputs.release-version }}
-            falkordb/kubeblocks-dbctl:latest
+          outputs: type=image,name=falkordb/kubeblocks-dbctl,push-by-digest=true,name-canonical=true,push=true
+
+      # The publish build is a separate buildx run, so scan what was actually pushed
+      # (e.g. if it missed the scan job's cache and rebuilt the upgrade layer).
+      - name: Install Grype
+        id: grype
+        uses: anchore/scan-action/download-grype@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          cache-db: true
+
+      - name: Scan pushed image with Grype
+        env:
+          GRYPE: ${{ steps.grype.outputs.cmd }}
+          IMAGE: falkordb/kubeblocks-dbctl@${{ steps.publish.outputs.digest }}
+        run: |
+          for platform in linux/amd64 linux/arm64; do
+            echo "::group::Grype scan of $IMAGE ($platform)"
+            "$GRYPE" "registry:$IMAGE" --platform "$platform" --only-fixed --fail-on high
+            echo "::endgroup::"
+          done
+
+      - name: Promote scanned image to release tags
+        env:
+          IMAGE: falkordb/kubeblocks-dbctl
+          DIGEST: ${{ steps.publish.outputs.digest }}
+          VERSION: ${{ needs.release-version.outputs.release-version }}
+        run: |
+          docker buildx imagetools create \
+            -t "$IMAGE:$VERSION" \
+            -t "$IMAGE:latest" \
+            "$IMAGE@$DIGEST"
