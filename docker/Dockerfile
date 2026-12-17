@@ -40,6 +40,9 @@ RUN --mount=type=bind,target=. \
 FROM docker.io/alpine:3.25 as dist
 ARG APK_MIRROR
 
+# Pull in security fixes published after the base image was built.
+RUN apk upgrade --no-cache
+
 COPY ./config /config
 COPY --from=builder /out/dbctl /bin
 
