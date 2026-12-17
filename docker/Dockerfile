@@ -11,7 +11,7 @@
 #TARGETARCH - Architecture from --platform, e.g. arm64
 #TARGETVARIANT - used to set target ARM variant, e.g. v7
 
-ARG GO_VERSION=1.27.4-alpine
+ARG GO_VERSION=1.27.5-alpine
                                                                                 
 FROM --platform=${BUILDPLATFORM} golang:${GO_VERSION} as builder
 
