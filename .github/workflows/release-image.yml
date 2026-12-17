@@ -118,20 +118,19 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Build and push Docker image
+      # Push by digest only: no public tag points at the image until it passes the scan below.
+      - name: Build and push Docker image by digest
+        id: publish
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./docker/Dockerfile
-          push: true
           platforms: linux/amd64,linux/arm64
           build-args: APK_UPGRADE_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: |
             type=gha,scope=release-amd64
             type=gha,scope=release-arm64
-          tags: |
-            falkordb/kubeblocks-dbctl:${{ needs.release-version.outputs.release-version }}
-            falkordb/kubeblocks-dbctl:latest
+          outputs: type=image,name=falkordb/kubeblocks-dbctl,push-by-digest=true,name-canonical=true,push=true
 
       # The publish build is a separate buildx run, so scan what was actually pushed
       # (e.g. if it missed the scan job's cache and rebuilt the upgrade layer).
@@ -141,13 +140,24 @@ jobs:
         with:
           cache-db: true
 
-      - name: Scan published image with Grype
+      - name: Scan pushed image with Grype
         env:
           GRYPE: ${{ steps.grype.outputs.cmd }}
-          IMAGE: falkordb/kubeblocks-dbctl:${{ needs.release-version.outputs.release-version }}
+          IMAGE: falkordb/kubeblocks-dbctl@${{ steps.publish.outputs.digest }}
         run: |
           for platform in linux/amd64 linux/arm64; do
             echo "::group::Grype scan of $IMAGE ($platform)"
             "$GRYPE" "registry:$IMAGE" --platform "$platform" --only-fixed --fail-on high
             echo "::endgroup::"
           done
+
+      - name: Promote scanned image to release tags
+        env:
+          IMAGE: falkordb/kubeblocks-dbctl
+          DIGEST: ${{ steps.publish.outputs.digest }}
+          VERSION: ${{ needs.release-version.outputs.release-version }}
+        run: |
+          docker buildx imagetools create \
+            -t "$IMAGE:$VERSION" \
+            -t "$IMAGE:latest" \
+            "$IMAGE@$DIGEST"
