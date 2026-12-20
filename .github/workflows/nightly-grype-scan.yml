@@ -2,8 +2,9 @@ name: Nightly Grype Scan
 
 # Builds the image from main every night for linux/amd64 and linux/arm64 and scans it with Grype.
 # When fixable high/critical vulnerabilities are found, the "bump" job raises the
-# Go toolchain, the Alpine base image and the affected Go modules to fixed
-# versions, rebuilds, rescans and opens (or updates) a pull request.
+# Go toolchain and the affected Go modules to fixed versions, rebuilds, rescans
+# and opens (or updates) a pull request. OS packages in the Debian runtime image
+# are upgraded with apt-get on every build.
 
 on:
   schedule:
@@ -105,7 +106,7 @@ jobs:
           name: grype-results
           path: ${{ runner.temp }}/before
 
-      - name: Resolve latest Go and Alpine versions
+      - name: Resolve latest Go version
         id: versions
         run: |
           set -euo pipefail
@@ -115,12 +116,9 @@ jobs:
           # Latest patch of the current minor; if that minor is no longer supported, the newest stable.
           new_go=$(jq -r --arg m "$minor" '([.[].version | select(startswith($m))][0]) // .[0].version' <<<"$releases")
           new_go=${new_go#go}
-          alpine=$(curl -fsSL https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml \
-            | awk '/branch:/{sub("v","",$2); print $2; exit}')
           {
             echo "current_go=$cur_go"
             echo "go=$new_go"
-            echo "alpine=$alpine"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
@@ -129,15 +127,13 @@ jobs:
           go-version: ${{ steps.versions.outputs.go }}
           cache: false
 
-      - name: Bump Go toolchain and Alpine base image
+      - name: Bump Go toolchain
         env:
           NEW_GO: ${{ steps.versions.outputs.go }}
-          NEW_ALPINE: ${{ steps.versions.outputs.alpine }}
         run: |
           set -euo pipefail
           go mod edit -go="$NEW_GO"
           sed -i -E "s/^ARG GO_VERSION=.*/ARG GO_VERSION=${NEW_GO}-alpine/" docker/Dockerfile
-          sed -i -E "s#^(FROM docker\.io/alpine:)[^ ]+#\1${NEW_ALPINE}#" docker/Dockerfile
 
       - name: Bump vulnerable Go modules
         env:
@@ -202,7 +198,7 @@ jobs:
           }
           {
             echo "The nightly Grype scan found fixable vulnerabilities at or above **${SEVERITY_CUTOFF}** severity."
-            echo "This PR bumps the Go toolchain (${CUR_GO} → ${NEW_GO}), the Alpine base image and the affected Go modules."
+            echo "This PR bumps the Go toolchain (${CUR_GO} → ${NEW_GO}) and the affected Go modules."
             echo
             if [ "$clean" = true ]; then
               echo "✅ The rebuilt image passes the scan."
