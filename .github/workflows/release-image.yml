@@ -71,7 +71,7 @@ jobs:
           tags: falkordb/kubeblocks-dbctl:scan-${{ matrix.arch }}
           # Same value in the publish job, so it reuses the exact layer that was scanned.
           # run_attempt makes a re-run upgrade packages again instead of reusing an old layer.
-          build-args: APK_UPGRADE_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
+          build-args: PKG_UPGRADE_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: type=gha,scope=release-${{ matrix.arch }}
           # Cache export must succeed: the publish job relies on it to push the scanned layers.
           cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
@@ -126,7 +126,7 @@ jobs:
           context: .
           file: ./docker/Dockerfile
           platforms: linux/amd64,linux/arm64
-          build-args: APK_UPGRADE_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
+          build-args: PKG_UPGRADE_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: |
             type=gha,scope=release-amd64
             type=gha,scope=release-arm64

@@ -37,14 +37,19 @@ RUN --mount=type=bind,target=. \
     --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="${LD_FLAGS}" -a -o /out/dbctl cmd/dbctl/main.go
 
-FROM docker.io/alpine:3.25 as dist
-ARG APK_MIRROR
+# Debian slim instead of Alpine: Alpine's busybox (required by every Alpine
+# image) has had High CVEs whose fixes were not built for arm64. The image is
+# only used to copy the static dbctl binary and /config (via `cp`).
+FROM docker.io/debian:trixie-slim AS dist
 
 # Pull in security fixes published after the base image was built.
-# apk --no-cache does not bypass Docker layer caching: pass a fresh value
-# (the release workflow uses its run id) so this layer is rebuilt.
-ARG APK_UPGRADE_CACHE_BUST
-RUN echo "apk upgrade cache bust: ${APK_UPGRADE_CACHE_BUST}" && apk upgrade --no-cache
+# Docker layer caching would otherwise reuse a stale layer: pass a fresh value
+# (the release workflow uses its run id and attempt) so this layer is rebuilt.
+ARG PKG_UPGRADE_CACHE_BUST
+RUN echo "package upgrade cache bust: ${PKG_UPGRADE_CACHE_BUST}" \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY ./config /config
 COPY --from=builder /out/dbctl /bin
